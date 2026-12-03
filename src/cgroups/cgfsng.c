@@ -731,18 +731,27 @@ static int cgfsng_get_memory_stats(struct cgroup_ops *ops, const char *cgroup,
 	return cgfsng_get_memory(ops, cgroup, "memory.stat", value);
 }
 
+/*
+ * Prefer the effective set over the configured one: cpuset.cpus may contain
+ * CPUs denied by a parent or offlined on the host. cgroup v1 and v2 expose
+ * the effective set under different names.
+ */
 static char *readat_cpuset(int cgroup_fd)
 {
 	__do_free char *val = NULL;
+	const char *files[] = {
+		"cpuset.cpus.effective",
+		"cpuset.effective_cpus",
+		"cpuset.cpus",
+		NULL,
+	};
 
-	val = readat_file(cgroup_fd, "cpuset.cpus");
-	if (val && strcmp(val, "") != 0)
-		return move_ptr(val);
-
-	free_disarm(val);
-	val = readat_file(cgroup_fd, "cpuset.cpus.effective");
-	if (val && strcmp(val, "") != 0)
-		return move_ptr(val);
+	for (const char **f = files; *f; f++) {
+		val = readat_file(cgroup_fd, *f);
+		if (val && strcmp(val, "") != 0)
+			return move_ptr(val);
+		free_disarm(val);
+	}
 
 	return NULL;
 }
@@ -771,33 +780,21 @@ static int cgfsng_get_cpuset_cpus(struct cgroup_ops *ops, const char *cgroup,
 	if (cgroup_fd < 0)
 		return -1;
 
-	v = readat_cpuset(cgroup_fd);
-	if (v) {
-		*value = v;
-		return ret;
-	}
-
-	/*
-	 * cpuset.cpus and cpuset.cpus.effective are empty so we need to look
-	 * the nearest ancestor with a non-empty cpuset.cpus{.effective} file.
-	 */
+	/* The controller may only be enabled on an ancestor. */
 	for (;;) {
 		int fd;
 
-		fd = openat_safe(cgroup_fd, "../");
-		if (fd < 0 || !is_cgroup_fd(fd))
-			return -1;
-
-		close_prot_errno_replace(cgroup_fd, fd);
-
-		v = readat_cpuset(fd);
+		v = readat_cpuset(cgroup_fd);
 		if (v) {
 			*value = v;
 			return ret;
 		}
-	}
 
-	return -1;
+		fd = openat_safe(cgroup_fd, "../");
+		if (fd < 0 || !is_cgroup_fd(fd))
+			return -1;
+		close_prot_errno_replace(cgroup_fd, fd);
+	}
 }
 
 static int cgfsng_get_io(struct cgroup_ops *ops, const char *cgroup,
